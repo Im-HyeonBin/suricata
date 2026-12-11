@@ -19,9 +19,49 @@
 //! ASDU fields are added alongside the ASDU parser.
 
 use super::iec104::Iec104Transaction;
-use super::parser::ApciType;
+use super::parser::{ApciType, Asdu, ElementValue};
 use crate::jsonbuilder::{JsonBuilder, JsonError};
 use std;
+
+fn log_asdu(asdu: &Asdu, js: &mut JsonBuilder) -> Result<(), JsonError> {
+    js.open_object("asdu")?;
+    js.set_uint("type_id", asdu.type_id.as_u8() as u64)?;
+    js.set_string("type_name", asdu.type_id.to_str())?;
+    js.set_bool("sq", asdu.sq)?;
+    js.set_uint("num_objects", asdu.num_objects as u64)?;
+    js.set_uint("cot", asdu.cot.cause as u64)?;
+    js.set_bool("negative", asdu.cot.negative)?;
+    js.set_bool("test", asdu.cot.test)?;
+    js.set_uint("originator", asdu.cot.originator as u64)?;
+    js.set_uint("common_address", asdu.common_address as u64)?;
+
+    if !asdu.objects.is_empty() {
+        js.open_array("objects")?;
+        for obj in &asdu.objects {
+            js.start_object()?;
+            js.set_uint("ioa", obj.ioa as u64)?;
+            match &obj.value {
+                ElementValue::SinglePoint { spi, quality } => {
+                    js.set_bool("spi", *spi)?;
+                    js.set_uint("quality", *quality as u64)?;
+                }
+                ElementValue::SingleCommand { scs, qu, select } => {
+                    js.set_bool("scs", *scs)?;
+                    js.set_uint("qu", *qu as u64)?;
+                    js.set_bool("select", *select)?;
+                }
+                ElementValue::Interrogation { qoi } => {
+                    js.set_uint("qoi", *qoi as u64)?;
+                }
+                ElementValue::Raw(_) => {}
+            }
+            js.close()?;
+        }
+        js.close()?;
+    }
+    js.close()?;
+    Ok(())
+}
 
 fn log_iec104(tx: &Iec104Transaction, js: &mut JsonBuilder) -> Result<(), JsonError> {
     js.open_object("iec104")?;
@@ -32,7 +72,7 @@ fn log_iec104(tx: &Iec104Transaction, js: &mut JsonBuilder) -> Result<(), JsonEr
             js.set_uint("send_seq", send_seq as u64)?;
             js.set_uint("recv_seq", recv_seq as u64)?;
             if let Some(ref asdu) = tx.asdu {
-                js.set_uint("asdu_len", asdu.len() as u64)?;
+                log_asdu(asdu, js)?;
             }
         }
         ApciType::S { recv_seq } => {

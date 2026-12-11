@@ -17,6 +17,7 @@
 
 //! IEC 60870-5-104 (IEC-104) application-layer support.
 
+pub mod detect;
 pub mod iec104;
 pub mod logger;
 pub mod parser;

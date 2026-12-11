@@ -36,7 +36,7 @@ use std::os::raw::{c_char, c_int, c_void};
 use suricata_sys::sys::{
     AppLayerParserState, AppProto, SCAppLayerParserConfParserEnabled,
     SCAppLayerParserRegisterLogger, SCAppLayerParserStateIssetFlag,
-    SCAppLayerProtoDetectConfProtoDetectionEnabled,
+    SCAppLayerProtoDetectConfProtoDetectionEnabled, SCSigTablePreRegister,
 };
 
 /// Default upper bound on live transactions, overridable via
@@ -55,9 +55,8 @@ pub struct Iec104Transaction {
     tx_id: u64,
     /// Decoded APCI header for this APDU.
     pub apci: parser::Apci,
-    /// Raw ASDU payload (present only on I-format frames). ASDU decoding is
-    /// done in a later stage; the bytes are retained for logging/detection.
-    pub asdu: Option<Vec<u8>>,
+    /// Decoded ASDU (present only on I-format frames that carry one).
+    pub asdu: Option<parser::Asdu>,
 
     tx_data: AppLayerTxData,
 }
@@ -65,6 +64,23 @@ pub struct Iec104Transaction {
 impl Transaction for Iec104Transaction {
     fn id(&self) -> u64 {
         self.tx_id
+    }
+}
+
+impl Iec104Transaction {
+    /// Stable u8 code for the APCI format, used by the `iec104.apci_type`
+    /// detection keyword (0 = I, 1 = S, 2 = U).
+    pub fn apci_type_code(&self) -> u8 {
+        match self.apci.apci_type {
+            parser::ApciType::I { .. } => 0,
+            parser::ApciType::S { .. } => 1,
+            parser::ApciType::U { .. } => 2,
+        }
+    }
+
+    /// ASDU Type Identification for this transaction, if it carries an ASDU.
+    pub fn type_id(&self) -> Option<u8> {
+        self.asdu.as_ref().map(|a| a.type_id.as_u8())
     }
 }
 
@@ -106,7 +122,7 @@ impl Iec104State {
         self.transactions.iter().find(|tx| tx.tx_id == tx_id + 1)
     }
 
-    fn new_tx(&mut self, apci: parser::Apci, asdu: Option<Vec<u8>>) -> Iec104Transaction {
+    fn new_tx(&mut self, apci: parser::Apci, asdu: Option<parser::Asdu>) -> Iec104Transaction {
         self.tx_id += 1;
         Iec104Transaction {
             tx_id: self.tx_id,
@@ -154,10 +170,12 @@ impl Iec104State {
                 Ok((_rem, apci)) => {
                     let asdu_len = apci.asdu_len();
                     let asdu = if asdu_len > 0 {
-                        Some(
-                            start[parser::IEC104_APCI_LEN..parser::IEC104_APCI_LEN + asdu_len]
-                                .to_vec(),
-                        )
+                        let asdu_bytes =
+                            &start[parser::IEC104_APCI_LEN..parser::IEC104_APCI_LEN + asdu_len];
+                        // A malformed ASDU does not desync the stream: the APCI
+                        // length already told us the APDU boundary, so we just
+                        // record the APCI and move on.
+                        parser::parse_asdu(asdu_bytes).ok().map(|(_, a)| a)
                     } else {
                         None
                     };
@@ -329,6 +347,7 @@ pub unsafe extern "C" fn SCRegisterIec104Parser() {
             }
         }
         SCAppLayerParserRegisterLogger(IPPROTO_TCP, ALPROTO_IEC104);
+        SCSigTablePreRegister(Some(super::detect::detect_iec104_register));
         SCLogNotice!("Rust IEC-104 parser registered.");
     } else {
         SCLogNotice!("Protocol detector and parser disabled for IEC-104.");

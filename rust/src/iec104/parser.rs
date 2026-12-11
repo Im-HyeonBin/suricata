@@ -34,11 +34,16 @@
 //!     - `01` -> S-format (supervisory, acknowledgement only, no ASDU)
 //!     - `11` -> U-format (unnumbered control: STARTDT/STOPDT/TESTFR)
 //!
-//! This module parses the APCI header only; ASDU decoding is handled
-//! separately (and is out of scope for the initial skeleton).
+//! For I-format frames the ASDU that follows the APCI is decoded by
+//! [`parse_asdu`]: the Data Unit Identifier (Type Identification, Variable
+//! Structure Qualifier, Cause of Transmission, Common Address) and the
+//! Information Objects. A handful of common Type Identifications are decoded
+//! element-by-element; the rest are kept as raw object bytes.
 
-use nom8::number::streaming::{be_u16, u8 as take_u8};
+use nom8::number::complete::{le_u16, u8 as take_u8_c};
+use nom8::number::streaming::u8 as take_u8;
 use nom8::IResult;
+use nom8::Parser;
 
 /// Fixed start octet that opens every APDU.
 pub const IEC104_START_BYTE: u8 = 0x68;
@@ -190,12 +195,204 @@ pub fn probe(input: &[u8]) -> IResult<&[u8], ()> {
     Ok((input, ()))
 }
 
-// Silence an unused-import warning on be_u16 until the ASDU parser lands; the
-// common-address and IOA fields are little-endian u16/u24 reads that will use
-// it. Keeping the import documents the intended direction.
-#[allow(dead_code)]
-fn _reserved_for_asdu(i: &[u8]) -> IResult<&[u8], u16> {
-    be_u16(i)
+// ---------------------------------------------------------------------------
+// ASDU
+// ---------------------------------------------------------------------------
+//
+// IEC-104 fixes the system-parameter field lengths (unlike IEC-101, where they
+// are configurable): Cause of Transmission = 2 octets (cause + originator
+// address), Common Address of ASDU = 2 octets, Information Object Address =
+// 3 octets. All multi-octet integers are little-endian.
+
+/// Information Object Address field length (octets).
+pub const IEC104_IOA_LEN: usize = 3;
+
+/// Type Identification values. Only the subset decoded element-by-element is
+/// enumerated; any other value is carried through as [`TypeId::Unknown`].
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum TypeId {
+    /// 1 - M_SP_NA_1: single-point information.
+    SinglePoint,
+    /// 45 - C_SC_NA_1: single command.
+    SingleCommand,
+    /// 100 - C_IC_NA_1: (general) interrogation command.
+    InterrogationCommand,
+    Unknown(u8),
+}
+
+impl TypeId {
+    pub fn from_u8(v: u8) -> TypeId {
+        match v {
+            1 => TypeId::SinglePoint,
+            45 => TypeId::SingleCommand,
+            100 => TypeId::InterrogationCommand,
+            other => TypeId::Unknown(other),
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            TypeId::SinglePoint => 1,
+            TypeId::SingleCommand => 45,
+            TypeId::InterrogationCommand => 100,
+            TypeId::Unknown(v) => v,
+        }
+    }
+
+    pub fn to_str(self) -> &'static str {
+        match self {
+            TypeId::SinglePoint => "M_SP_NA_1",
+            TypeId::SingleCommand => "C_SC_NA_1",
+            TypeId::InterrogationCommand => "C_IC_NA_1",
+            TypeId::Unknown(_) => "unknown",
+        }
+    }
+
+    /// Length in octets of a single information element for this type (not
+    /// counting the IOA). `None` means the element layout is not decoded.
+    fn element_len(self) -> Option<usize> {
+        match self {
+            // SIQ / SCO / QOI are each a single octet.
+            TypeId::SinglePoint | TypeId::SingleCommand | TypeId::InterrogationCommand => Some(1),
+            TypeId::Unknown(_) => None,
+        }
+    }
+}
+
+/// Decoded information-element payload for the subset of types we understand.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub enum ElementValue {
+    /// M_SP_NA_1: single-point status (SPI) plus the quality-descriptor bits.
+    SinglePoint { spi: bool, quality: u8 },
+    /// C_SC_NA_1: single command state (SCS), qualifier (QU) and select/execute.
+    SingleCommand { scs: bool, qu: u8, select: bool },
+    /// C_IC_NA_1: qualifier of interrogation (QOI).
+    Interrogation { qoi: u8 },
+    /// Element bytes retained verbatim (type not decoded).
+    Raw(Vec<u8>),
+}
+
+/// One Information Object: its address and decoded element value.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct InfoObject {
+    pub ioa: u32,
+    pub value: ElementValue,
+}
+
+/// Cause of Transmission, split into its sub-fields.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct Cot {
+    /// 6-bit cause code.
+    pub cause: u8,
+    /// P/N bit: a negative confirmation.
+    pub negative: bool,
+    /// T bit: test.
+    pub test: bool,
+    /// Originator address (second COT octet).
+    pub originator: u8,
+}
+
+/// A decoded ASDU.
+#[derive(Debug, PartialEq, Eq, Clone)]
+pub struct Asdu {
+    pub type_id: TypeId,
+    /// Structure qualifier: true = a single IOA followed by a sequence of
+    /// elements; false = each element carries its own IOA.
+    pub sq: bool,
+    /// Number of information objects / elements (VSQ low 7 bits).
+    pub num_objects: u8,
+    pub cot: Cot,
+    pub common_address: u16,
+    pub objects: Vec<InfoObject>,
+}
+
+fn read_ioa(input: &[u8]) -> IResult<&[u8], u32> {
+    let (input, lo) = take_u8_c(input)?;
+    let (input, mid) = take_u8_c(input)?;
+    let (input, hi) = take_u8_c(input)?;
+    Ok((
+        input,
+        (lo as u32) | ((mid as u32) << 8) | ((hi as u32) << 16),
+    ))
+}
+
+fn decode_element(type_id: TypeId, raw: &[u8]) -> ElementValue {
+    match type_id {
+        TypeId::SinglePoint => ElementValue::SinglePoint {
+            spi: raw[0] & 0x01 != 0,
+            quality: raw[0] & 0xf0,
+        },
+        TypeId::SingleCommand => ElementValue::SingleCommand {
+            scs: raw[0] & 0x01 != 0,
+            qu: (raw[0] >> 2) & 0x1f,
+            select: raw[0] & 0x80 != 0,
+        },
+        TypeId::InterrogationCommand => ElementValue::Interrogation { qoi: raw[0] },
+        TypeId::Unknown(_) => ElementValue::Raw(raw.to_vec()),
+    }
+}
+
+/// Parse a complete ASDU from `input` (the octets following the APCI of an
+/// I-frame). Uses complete combinators: the caller only invokes this once the
+/// whole APDU is buffered.
+pub fn parse_asdu(input: &[u8]) -> IResult<&[u8], Asdu> {
+    let (input, type_raw) = take_u8_c(input)?;
+    let (input, vsq) = take_u8_c(input)?;
+    let (input, cot_octet) = take_u8_c(input)?;
+    let (input, originator) = take_u8_c(input)?;
+    let (input, common_address) = le_u16(input)?;
+
+    let type_id = TypeId::from_u8(type_raw);
+    let sq = vsq & 0x80 != 0;
+    let num_objects = vsq & 0x7f;
+    let cot = Cot {
+        cause: cot_octet & 0x3f,
+        negative: cot_octet & 0x40 != 0,
+        test: cot_octet & 0x80 != 0,
+        originator,
+    };
+
+    let mut objects = Vec::new();
+    let mut rest = input;
+
+    if let Some(elen) = type_id.element_len() {
+        if sq {
+            // One IOA, then num_objects consecutive elements with implied
+            // incrementing addresses.
+            let (r, base_ioa) = read_ioa(rest)?;
+            rest = r;
+            for i in 0..num_objects as u32 {
+                let (r, elem) = nom8::bytes::complete::take(elen).parse(rest)?;
+                rest = r;
+                objects.push(InfoObject {
+                    ioa: base_ioa + i,
+                    value: decode_element(type_id, elem),
+                });
+            }
+        } else {
+            for _ in 0..num_objects {
+                let (r, ioa) = read_ioa(rest)?;
+                let (r, elem) = nom8::bytes::complete::take(elen).parse(r)?;
+                rest = r;
+                objects.push(InfoObject {
+                    ioa,
+                    value: decode_element(type_id, elem),
+                });
+            }
+        }
+    }
+
+    Ok((
+        rest,
+        Asdu {
+            type_id,
+            sq,
+            num_objects,
+            cot,
+            common_address,
+            objects,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -269,5 +466,95 @@ mod tests {
         assert!(probe(&[0x68, 0xfe]).is_err());
         // One octet only -> needs more data.
         assert!(matches!(probe(&[0x68]), Err(Err::Incomplete(_))));
+    }
+
+    #[test]
+    fn test_parse_asdu_interrogation() {
+        // C_IC_NA_1 (TypeID 100), SQ=0, 1 object, COT=6 (activation),
+        // originator 0, common address 1, IOA 0, QOI 20 (station interrogation).
+        let asdu = [
+            100,  // type id
+            0x01, // vsq: sq=0, count=1
+            0x06, // cot: cause=6, p/n=0, test=0
+            0x00, // originator
+            0x01, 0x00, // common address = 1 (LE)
+            0x00, 0x00, 0x00, // ioa = 0
+            20,   // qoi
+        ];
+        let (rem, a) = parse_asdu(&asdu).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(a.type_id, TypeId::InterrogationCommand);
+        assert_eq!(a.type_id.as_u8(), 100);
+        assert!(!a.sq);
+        assert_eq!(a.num_objects, 1);
+        assert_eq!(a.cot.cause, 6);
+        assert!(!a.cot.negative);
+        assert_eq!(a.common_address, 1);
+        assert_eq!(a.objects.len(), 1);
+        assert_eq!(a.objects[0].ioa, 0);
+        assert_eq!(a.objects[0].value, ElementValue::Interrogation { qoi: 20 });
+    }
+
+    #[test]
+    fn test_parse_asdu_single_command() {
+        // C_SC_NA_1 (TypeID 45), SQ=0, 1 object, COT=6, common address 1,
+        // IOA 100, SCO = 0x81 (SCS=1 on, S/E=1 select).
+        let asdu = [45, 0x01, 0x06, 0x00, 0x01, 0x00, 0x64, 0x00, 0x00, 0x81];
+        let (rem, a) = parse_asdu(&asdu).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(a.type_id, TypeId::SingleCommand);
+        assert_eq!(a.objects[0].ioa, 100);
+        assert_eq!(
+            a.objects[0].value,
+            ElementValue::SingleCommand {
+                scs: true,
+                qu: 0,
+                select: true
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_asdu_single_point_sequence() {
+        // M_SP_NA_1 (TypeID 1), SQ=1, 3 elements starting at IOA 10.
+        // SIQ values: 0x01 (on), 0x00 (off), 0x01 (on).
+        let asdu = [
+            1, 0x83, // vsq: sq=1, count=3
+            0x03, // cot: cause=3 (spontaneous)
+            0x00, 0x01, 0x00, // originator, common address = 1
+            0x0a, 0x00, 0x00, // base ioa = 10
+            0x01, 0x00, 0x01,
+        ];
+        let (rem, a) = parse_asdu(&asdu).unwrap();
+        assert!(rem.is_empty());
+        assert!(a.sq);
+        assert_eq!(a.objects.len(), 3);
+        assert_eq!(a.objects[0].ioa, 10);
+        assert_eq!(a.objects[1].ioa, 11);
+        assert_eq!(a.objects[2].ioa, 12);
+        assert_eq!(
+            a.objects[0].value,
+            ElementValue::SinglePoint {
+                spi: true,
+                quality: 0
+            }
+        );
+        assert_eq!(
+            a.objects[1].value,
+            ElementValue::SinglePoint {
+                spi: false,
+                quality: 0
+            }
+        );
+    }
+
+    #[test]
+    fn test_parse_asdu_unknown_type() {
+        // An unrecognised TypeID: the DUI is still parsed but no objects are
+        // enumerated.
+        let asdu = [200, 0x01, 0x03, 0x00, 0x01, 0x00, 0xde, 0xad];
+        let (_rem, a) = parse_asdu(&asdu).unwrap();
+        assert_eq!(a.type_id, TypeId::Unknown(200));
+        assert!(a.objects.is_empty());
     }
 }
