@@ -104,6 +104,7 @@ pub mod lua;
 pub mod dcerpc;
 pub mod dnp3;
 pub mod dns;
+pub mod iec104;
 pub mod ftp;
 pub mod krb;
 pub mod mdns;
